@@ -1,5 +1,18 @@
 # HAMi DRA Driver 实验计划
 
+## 目录
+
+- [一、实验环境](#一实验环境)
+- [二、环境检查](#二环境检查)
+- [三、实验步骤](#三实验步骤)
+- [四、GTX 1050 Ti 适配说明](#四gtx-1050-ti-适配说明)
+- [五、常见问题排查](#五常见问题排查)
+- [六、实验结果验证](#六实验结果验证)
+- [七、深入 DRA 机制分析](#七深入-dra-机制分析)
+- [八、DRA 特性全景](#八dra-特性全景)
+
+---
+
 ## 一、实验环境
 
 | 项目 | 说明 |
@@ -172,8 +185,6 @@ kubectl get resourceclaim single-gpu-0 -n test-dra -o yaml
 
 ```
 
-
-
 进入 Pod 验证 GPU 可用性：
 
 ```bash
@@ -192,7 +203,7 @@ Wed May 13 11:14:55 2026
 | N/A   49C    P8             N/A / ERR!  |       0MiB /   2048MiB |      0%      Default |
 |                                         |                        |                  N/A |
 +-----------------------------------------+------------------------+----------------------+
-                                                                                         
+                                                                                          
 +-----------------------------------------------------------------------------------------+
 | Processes:                                                                              |
 |  GPU   GI   CI        PID   Type   Process name                              GPU Memory |
@@ -427,7 +438,7 @@ Wed May 13 11:14:55 2026
 |   0  NVIDIA GeForce GTX 1050 Ti     Off |   00000000:01:00.0 Off |                  N/A |
 | N/A   49C    P8             N/A / ERR!  |       0MiB /   2048MiB |      0%      Default |
 |                                         |                        |                  N/A |
-+-----------------------------------------------------------------------------------------+
++-----------------------------------------+------------------------+----------------------+
 | Processes:                                                                              |
 |  GPU   GI   CI        PID   Type   Process name                              GPU Memory |
 |        ID   ID                                                               Usage      |
@@ -505,4 +516,187 @@ Wed May 13 11:14:55 2026
 | 资源清理 | ✅ | HAMi-core 退出清理正常 |
 
 > **实验验证通过：HAMi DRA Driver + ResourceClaim 实现了 GPU 显存资源的细粒度切分与分配。**
->
+
+---
+
+## 七、深入 DRA 机制分析
+
+本章基于 [Kubernetes 官方 DRA 文档](https://kubernetes.io/docs/concepts/scheduling-eviction/dynamic-resource-allocation/)，将本实验的每一步映射到官方的 DRA 工作流中，深入理解底层机制。
+
+### 7.1 DRA 完整工作流（官方 vs 实验）
+
+Kubernetes 官方文档描述了 DRA 分配资源的五个步骤，以下用本实验的实际操作进行对应说明：
+
+| 步骤 | 官方描述 | 本实验中的对应 | 关键命令/对象 |
+|:----|:---------|:---------------|:-------------|
+| **1. ResourceSlice 创建** | 驱动创建 ResourceSlice 描述节点上的设备 | `hami-kubelet-plugin` 启动后在 Worker 节点创建 ResourceSlice | `kubectl get resourceslices` → 1 个设备 |
+| **2. 工作负载创建** | 控制平面检查工作负载是否引用 ResourceClaimTemplate / ResourceClaim | 提交 `setup.yaml` → 创建 DeviceClass + ResourceClaim | `kubectl apply -f setup.yaml` |
+| **3. ResourceSlice 过滤** | Scheduler 查找满足 ResourceClaim 需求的 ResourceSlice | Scheduler 检查 Worker 节点的 ResourceSlice 是否有可用 GPU | `single-gpu-0` → 找到匹配设备 |
+| **4. 资源分配** | Scheduler 用 first-fit 策略更新 ResourceClaim 的分配详情 | Scheduler 将单张 GPU 的 2Gi 显存 + 50% 算力分配给 `single-gpu-0` | `allocated,reserved` 状态 |
+| **5. Pod 调度** | Pod 放置到可访问资源的节点，驱动 + kubelet 配置设备 | Pod 被调度到 Worker 节点，CDI 注入 GPU 设备 + LD_PRELOAD 拦截 NVML | `pod-0` 运行在 worker |
+
+### 7.2 ResourceSlice 深度解析
+
+实验中看到的 ResourceSlice：
+```
+NAME                                             NODE     DRIVER                          POOL
+k8s-dra-driver-cluster-worker-hami-core-gpu...   worker   hami-core-gpu.project-hami.io   k8s-dra-driver-cluster-worker
+```
+
+对照官方 ResourceSlice 结构：
+
+```yaml
+# ResourceSlice 的核心结构（官方定义）
+kind: ResourceSlice
+spec:
+  driver: "hami-core-gpu.project-hami.io"  # 驱动标识
+  pool:                                    # 资源池
+    name: "k8s-dra-driver-cluster-worker"  # 池名称
+    generation: 1                          # 代际版本
+    resourceSliceCount: 1                  # 此池的切片总数
+  nodeName: "k8s-dra-driver-cluster-worker" # 可访问此资源的节点
+  devices:                                 # 设备列表
+  - name: "..."                            # 设备名称
+    attributes:                            # 设备属性（用于 CEL 过滤）
+      type: "hami-gpu"
+    capacity:                              # 设备容量
+      memory: "4Gi"                        # 物理显存 4GB
+```
+
+> **注意**：`nodeName` 指定了**只有 Worker 节点**可以访问 GPU。实验中 Control-Plane 节点没有 ResourceSlice，因为 DRA DaemonSet 只运行在 Worker 节点。这是由 `ds.yaml` 的 nodeSelector 和 Control-Plane 的 taint 共同决定的。
+
+### 7.3 DeviceClass CEL 表达式解析
+
+`setup.yaml` 中的 DeviceClass 定义：
+
+```yaml
+apiVersion: resource.k8s.io/v1
+kind: DeviceClass
+metadata:
+  name: hami-core-gpu.project-hami.io
+spec:
+  selectors:
+  - cel:
+      expression: |-
+        device.driver == "hami-core-gpu.project-hami.io" && 
+        device.attributes["hami-core-gpu.project-hami.io"].type == "hami-gpu"
+```
+
+**CEL 表达式分解：**
+
+| 条件 | 含义 |
+|:-----|:------|
+| `device.driver == "hami-core-gpu.project-hami.io"` | 只选择由 `hami-core-gpu` 驱动管理的设备 |
+| `device.attributes["hami-core-gpu.project-hami.io"].type == "hami-gpu"` | 设备属性中 type 必须为 `hami-gpu` |
+
+这个 DeviceClass 命名遵循 K8s 约定——`<driver-name>` 格式，使得 DeviceClass 与设备驱动一一对应。
+
+### 7.4 Consumable Capacity（可消耗容量）
+
+> **K8s v1.36 beta** — 本实验中 `DRAConsumableCapacity=true` 默认开启。
+
+**概念**：Consumable Capacity 允许同一个设备被多个独立的 ResourceClaim 共享，由 Scheduler 管理设备容量的分配上限。这类似于多个 Pod 共享一个 Node 的 CPU/内存——ResourceClaim 可以共享一个 Device 的容量。
+
+**与本实验的关联：**
+
+- `single-gpu-0` 请求了 `memory: 2Gi, cores: 50`（使用了 GPU 的 2GB 显存）
+- `double-gpu-0` 请求了 2× `memory: 1.5Gi, cores: 30`（试图在同一 GPU 上切分 2 个份额）
+
+在 **Consumable Capacity** 模型下，`double-gpu-0` 的两个请求试图从同一 GPU 设备消耗容量。但 DRA 的 Consumable Capacity 要求设备（ResourceSlice）设置了 `allowMultipleAllocations: true` 才能被多个 independent ResourceClaim 共享。HAMi 的驱动实现中，如果一张 GPU 尚未启用多分配，则 `double-gpu-0` 只能等待 `single-gpu-0` 释放后才能分配。
+
+**配置 Consumable Capacity 的 ResourceSlice 示例（官方文档）：**
+
+```yaml
+kind: ResourceSlice
+spec:
+  devices:
+  - name: eth1
+    allowMultipleAllocations: true              # 允许多个 ResourceClaim 共享
+    capacity:
+      bandwidth:
+        requestPolicy:
+          default: "1M"
+          validRange:
+            min: "1M"
+            step: "8"
+        value: "10G"                            # 总带宽 10G
+```
+
+对应的 ResourceClaim：
+```yaml
+spec:
+  devices:
+    requests:
+    - name: req-0
+      exactly:
+        deviceClassName: resource.example.com
+        capacity:
+          requests:
+            bandwidth: "1M"                     # 从此设备消耗 1M 带宽
+```
+
+### 7.5 DRA 的可观测性
+
+官方 DRA 提供以下三种可观测性机制：
+
+| 机制 | K8s 版本 | 说明 |
+|:-----|:---------|:-----|
+| **kubelet device metrics** | GA | PodResourcesLister gRPC 服务，可通过 `DynamicResource` 消息获取设备名和 Claim 名 |
+| **ResourceClaim device status** | v1.33 beta | 驱动可在 ResourceClaim `status.devices` 字段报告设备状态（如网络接口的 IP 地址） |
+| **Device Health Monitoring** | v1.36 beta | 驱动通过 DRAResourceHealth gRPC 报告设备健康状态，显示在 Pod `status.allocatedResourcesStatus` |
+
+**在本实验中的应用**：实验主要通过 `kubectl describe` 和 `nvidia-smi` 手动验证设备健康状态。生产环境中应配置 PodResourcesLister + 健康监控自动检测 GPU 故障。
+
+### 7.6 DRA 的限制
+
+官方文档明确指出 DRA 目前不支持以下能力：
+
+| 限制 | 说明 | 对本实验的影响 |
+|:-----|:-----|:---------------|
+| **不支持抢占（preemption）** | 高优先级 Pod 不能驱逐正在使用 DRA 资源的低优先级 Pod | `double-gpu-0` 在 `single-gpu-0` 释放前只能 Pending |
+| **ResourceClaim status.reservedFor** 最多 256 项 | 只能记录 256 个 Pod 引用同一 ResourceClaim | 单卡共享场景下通常不会触及此限制 |
+| **不支持 DRA 资源抢占** | 与 CPU/内存的抢占互斥 | 如果 GPU 资源成为瓶颈，需要手动管理 Pod 优先级 |
+
+> 注意：v1.36 alpha 的 **PodGroup ResourceClaim** 特性通过将 ResourceClaim 绑定到 PodGroup 而非单个 Pod，部分解决了 `reservedFor` 的 256 项限制。
+
+---
+
+## 八、DRA 特性全景
+
+### 8.1 各版本特性速览
+
+| 特性 | K8s 版本 | 阶段 | 说明 |
+|:-----|:---------|:----|:------|
+| **DRA 基础** | v1.35 | ✅ **Stable** | DeviceClass / ResourceClaim / ResourceSlice 核心 API |
+| **Admin Access** | v1.36 | ✅ **Stable** | 授权用户可创建带 `adminAccess: true` 的请求，用于运维排障 |
+| **Prioritized List** | v1.36 | ✅ **Stable** | ResourceClaim 支持备用子请求列表，第一个可分配的优先 |
+| **Extended Resource by DRA** | v1.36 | ✅ **Beta** | DeviceClass 可绑定 `extendedResourceName`，兼容传统扩展资源用法 |
+| **Consumable Capacity** | v1.36 | ✅ **Beta** | 设备容量可被多个 ResourceClaim 按需消耗 |
+| **Partitionable Devices** | v1.36 | ✅ **Beta** | 支持跨物理设备的逻辑设备（Shared Counters 机制） |
+| **Granular Status Auth** | v1.36 | ✅ **Beta** | ResourceClaim 状态的细粒度 RBAC 授权 |
+| **Device Health Monitoring** | v1.36 | ✅ **Beta** | 驱动通过 gRPC 上报设备健康状态 |
+| **Workload ResourceClaims (PodGroup)** | v1.36 | 🔧 **Alpha** | PodGroup 级别 ResourceClaim，突破 256 Pod 限制 |
+| **Device Claim Status** | v1.33 | ✅ **Beta** | ResourceClaim status.devices 报告分配设备的驱动特定状态 |
+
+### 8.2 未来演进方向
+
+结合官方文档和本实验经验，DRA 在 GPU 虚拟化领域的演进方向：
+
+1. **DRA 原生 GPU 切分** — HAMi 当前通过 LD_PRELOAD 实现的显存限制，未来可能演变为 DRA 原生 capacity 约束
+2. **可分区设备（Partitionable Devices）** — v1.36 beta 的 Shared Counters 机制提供了 DRA 原生的设备分区能力
+3. **跨节点逻辑设备** — Partitionable Devices 支持跨多台物理机的逻辑设备，为大规模训练集群提供拓扑感知分配
+4. **设备健康自动化** — Device Health Monitoring 结合故障转移，实现 GPU 故障自动恢复
+
+> 更多多卡方案分析请参阅 [MULTI_GPU_RESEARCH.md](./MULTI_GPU_RESEARCH.md)
+
+---
+
+## 参考链接
+
+- [Project-HAMi / HAMi](https://github.com/Project-HAMi/HAMi) — 社区核心项目
+- [Project-HAMi / k8s-dra-driver](https://github.com/Project-HAMi/k8s-dra-driver) — DRA 版本驱动
+- [Kubernetes DRA (Dynamic Resource Allocation)](https://kubernetes.io/docs/concepts/scheduling-eviction/dynamic-resource-allocation/) — 官方文档
+- [CDI (Container Device Interface)](https://tags.cncf.io/container-device-interface)
+- [NVIDIA GPU Operator](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/)
+- [Volcano](https://volcano.sh/) — CNCF 批调度系统
+- [多卡 GPU 虚拟化方案调研](./MULTI_GPU_RESEARCH.md) — 本项目的多卡方案分析

@@ -579,7 +579,200 @@ graph TD
 
 ---
 
-## 七、总结
+## 八、DRA 原生多卡机制与未来展望
+
+本章基于 Kubernetes 官方 DRA 文档的最新特性，分析 DRA 在未来多卡 GPU 虚拟化场景中的原生能力。
+
+### 8.1 DRA 对多卡的原生支持
+
+Kubernetes DRA 从架构设计层面即为多设备场景而生：
+
+| DRA 特性 | 多卡支持方式 | 实验涉及 |
+|:---------|:-------------|:---------|
+| **ResourceSlice 的多设备列表** | 同一个 ResourceSlice 可描述节点上的所有 GPU 设备 | ✅ Worker 节点 1 个设备 |
+| **ResourceClaim 的多请求** | 一个 Claim 可包含多个 `requests` 子请求 | ✅ `double-gpu-0` |
+| **adminAccess** (v1.36 Stable) | 运维人员可创建跨所有设备的访问请求 | ❌ 未实验 |
+| **Consumable Capacity** (v1.36 Beta) | 设备容量可被多个 Claim 按需消耗 | ⚠️ HAMi 实现依赖 |
+| **Partitionable Devices** (v1.36 Beta) | 跨物理设备的逻辑设备分区 | ❌ 未实验 |
+
+### 8.2 Partitionable Devices（DRA v1.36 Beta）
+
+这是 DRA 原生支持多卡切分的关键机制——**Shared Counters**。
+
+**工作原理：**
+
+```
+┌──────────────────────────────────────────────────┐
+│  节点有 4 张 GPU（跨多物理设备的分区能力）          │
+│                                                    │
+│  物理设备:                                         │
+│  ┌──────┐ ┌──────┐ ┌──────┐ ┌──────┐             │
+│  │GPU-0 │ │GPU-1 │ │GPU-2 │ │GPU-3 │             │
+│  │4GB   │ │4GB   │ │4GB   │ │4GB   │             │
+│  └──┬───┘ └──┬───┘ └──┬───┘ └──┬───┘             │
+│     │        │        │        │                   │
+│     └──Shared Counters: gpu-memory (16GB total)───┘
+│                                                    │
+│  ResourceClaim 可请求任意组合的容量:                  │
+│  ├─ Pod-A: 需要 6GB → 从 GPU-0 取 4GB + GPU-1 取 2GB│
+│  └─ Pod-B: 需要 4GB → 从 GPU-1 剩余 2GB + GPU-2 取 2GB│
+└──────────────────────────────────────────────────┘
+```
+
+**Shared Counters 的配置方式（官方示例）：**
+
+```yaml
+kind: ResourceSlice
+spec:
+  devices:
+  - name: gpu-0
+    attributes:
+      vendor: nvidia
+    capacity:
+      gpu-memory:
+        value: "4Gi"
+    # Shared Counter 通过 deviceID 关联
+  - name: gpu-1
+    attributes:
+      vendor: nvidia
+    capacity:
+      gpu-memory:
+        value: "4Gi"
+---
+# 定义一个 Shared Counter：允许跨物理设备共享容量
+kind: DeviceClass
+spec:
+  config:
+  - opaque:
+      driver: hami-core-gpu.project-hami.io
+      parameters:
+        raw: |
+          {"sharedCounters": [{"name": "gpu-memory"}]}
+```
+
+**优势对比：**
+
+| 维度 | 当前 HAMi 实现 | DRA Partitionable Devices |
+|:-----|:---------------|:--------------------------|
+| 隔离机制 | LD_PRELOAD 软拦截 | DRA 原生 capacity 约束 |
+| 跨设备切分 | 需驱动层支持 | DRA 原生 Shared Counters |
+| 标准化 | HAMi 自定义 | K8s 标准 API |
+| 版本 | 现有 | v1.36+ Beta |
+| 驱动改造成本 | 低（HOOK 方式） | 需 DRA 驱动重写 |
+
+### 8.3 DRA 对多卡调度的增强
+
+DRA 提供三种级别的调度增强，直接服务于多卡场景：
+
+| 级别 | DRA 特性 | 对应多卡场景 |
+|:----|:---------|:-------------|
+| **设备级** | DeviceClass CEL selectors + capacity 过滤 | 按显存/算力需求筛选合适的 GPU |
+| **节点级** | ResourceSlice nodeName 约束 | 确保 GPU 在可访问节点上 |
+| **集群级** | Scheduler 跨节点全局 view | 跨节点多卡分配（binpack/spread） |
+
+**多卡调度流程（DRA 原生）：**
+
+```
+1️⃣ 提交 ResourceClaim (requests: ×2 GPU)
+        │
+        ▼
+2️⃣ Scheduler 扫描所有节点的 ResourceSlice
+  ├─ Node-1: GPU-0 (4Gi free), GPU-1 (2Gi free)
+  ├─ Node-2: GPU-0 (4Gi free), GPU-1 (4Gi free)
+  └─ Node-3: GPU-0 (1Gi free)
+        │
+        ▼
+3️⃣ CEL 表达式过滤 + capacity 匹配
+  → 候选: Node-2 (GPU-0 + GPU-1) 4Gi × 2
+        │
+        ▼
+4️⃣ First-fit 分配 → ResourceClaim 记录分配详情
+        │
+        ▼
+5️⃣ Pod 调度到 Node-2 → kubelet + 驱动配置设备
+```
+
+### 8.4 DRA 原生 vs HAMi 自定义多卡方案对比
+
+| 对比维度 | HAMi DRA 当前实现 | DRA 原生方案 (未来演进) |
+|:---------|:-----------------|:----------------------|
+| **资源模型** | HAMi 自定义 capacity（memory/cores） | DRA 标准化 capacity 模型 |
+| **调度策略** | Scheduler Extender 扩展 | DRA Scheduler 原生调度 |
+| **共享能力** | 通过 Consumable Capacity + 驱动配合 | 原生 Partitionable Devices |
+| **可观测性** | 无内置指标 | Device Health Monitoring + PodResourcesLister |
+| **抢占机制** | ❌ 不支持 | ❌ DRA 也不支持（未来可能） |
+| **跨节点逻辑设备** | ❌ 未实现 | ⚠️ Partitionable Devices Beta |
+| **成熟度** | 生产可用（v1 稳定） | 实验性（v1.36 Beta） |
+
+### 8.5 HAMi DRA 驱动演进路线图
+
+结合 DRA 官方特性演进，对本项目的 `k8s-dra-driver` 驱动的推测演进路径：
+
+```mermaid
+graph LR
+    A[当前: v0.1.0<br/>基础 DRA 支持] --> B[近期: Consumable Capacity<br/>允许多 Claim 共享单卡]
+    B --> C[中期: Shared Counters<br/>跨设备容量池化]
+    C --> D[远期: Partitionable Devices<br/>跨物理设备逻辑分区]
+    D --> E[最终: DRA 原生 GPU 虚拟化<br/>替代 LD_PRELOAD]
+    
+    style A fill:#f9f,stroke:#333,color:black
+    style E fill:#9f9,stroke:#333,color:black
+```
+
+> **注**：以上演进路线基于 DRA 官方特性推测，实际进度取决于 HAMi 社区和 K8s DRA 上游的推进速度。
+
+### 8.6 多卡场景的最佳实践建议
+
+基于 DRA 原生机制和现有开源方案，针对不同场景的建设建议：
+
+#### 短期方案（现在可用）
+
+```
+┌──────────────────────────────────────────┐
+│  场景：2-4× 消费级 GTX/RTX 显卡           │
+│                                          │
+│  推荐：HAMi v1 (Extended Resources)       │
+│  ├─ 成熟稳定，生产可用                      │
+│  ├─ 完善的多卡分配和隔离                    │
+│  └─ 社区活跃，问题响应快                    │
+│                                          │
+│  部署方式：Helm                           │
+│  helm repo add hami https://...          │
+│  helm install hami hami/hami             │
+└──────────────────────────────────────────┘
+```
+
+#### 中期方案（适合探索）
+
+```
+┌──────────────────────────────────────────┐
+│  场景：尝试 DRA 新特性                      │
+│                                          │
+│  推荐：HAMi DRA (本项目)                   │
+│  ├─ 体验 DRA 原生机制                      │
+│  ├─ 需 K8s ≥ 1.34 + DRA 开启              │
+│  ├─ 多卡能力待完善                         │
+│  └─ 适合技术探索和贡献                      │
+└──────────────────────────────────────────┘
+```
+
+#### 长期方案（理想目标）
+
+```
+┌──────────────────────────────────────────┐
+│  场景：大规模 A100/H100 集群               │
+│                                          │
+│  推荐：NVIDIA MIG + DRA 混合              │
+│  ├─ MIG 提供硬隔离保障 SLA                 │
+│  ├─ DRA 提供灵活调度                       │
+│  ├─ GPU Operator 统一管理                  │
+│  └─ 发挥两种技术各自的优势                  │
+└──────────────────────────────────────────┘
+```
+
+---
+
+## 九、总结
 
 ### 核心结论
 
@@ -596,6 +789,7 @@ graph TD
 1. **当前方案（HAMi DRA）** 的多卡能力已在上游实现（DS 中的 `double-gpu-0` ResourceClaim），但受限于单卡物理环境无法演示
 2. **建议后续实验** 使用至少 2 张 NVIDIA GPU（可以是 GTX 1050 Ti SLI 或 RTX 3060 等消费级显卡）
 3. **HAMi DRA 对比 HAMi v1**：DRA 方案更符合 K8s 原生治理方向，但成熟度略低；短期建议以 HAMi v1 做生产部署
+4. **长期展望**：随着 DRA v1.36+ Partitionable Devices 等特性成熟，DRA 将提供原生 GPU 切分能力，逐步替代 LD_PRELOAD 软拦截方案
 
 ---
 
