@@ -1,0 +1,27 @@
+# 系统/编辑器临时文件
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# 日志文件
+*.log
+
+# 编译产物
+vendor/
+bin/
+build/
+dist/
+
+# IDE 配置
+.idea/
+.vscode/
+*.code-workspace
+
+# Docker 相关
+.docker/
+
+# 测试输出
+*.out
+*.test
